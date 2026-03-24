@@ -12,6 +12,28 @@ obsidian_asana/
         └── 001-{Task}.json    ← Full task metadata
 ```
 
+## Vault & cache layout
+
+```
+obsidian_asana/
+├── _cache/
+│   ├── workspaces.json              ← all workspaces
+│   ├── projects-{wsGid}.json        ← project list per workspace
+│   ├── sections-{projectGid}.json   ← sections per project
+│   ├── tasks-{projectGid}.json      ← shallow task list per project
+│   └── tasks/
+│       └── {taskGid}.json           ← full task detail (canonical task cache)
+└── {Workspace}/
+    └── {Project}/
+        └── 001-{Section}/
+            ├── 001-{Task}.md        ← Obsidian note
+            └── 001-{Task}.json      ← task detail sidecar (copy of cache)
+```
+
+The canonical task cache lives in `_cache/tasks/{gid}.json`. The `.json` sidecar next to each `.md` is a convenience copy — always in sync, timestamped from Asana metadata.
+
+Every layer is cached independently. On re-runs, any file already on disk is used as-is — no API call is made. The `.md` is always regenerated from the cached data (cheap and idempotent).
+
 ## Setup
 
 1. **Create an Asana Personal Access Token**
@@ -34,16 +56,21 @@ obsidian_asana/
 | *(none)* | Extract all projects across all workspaces |
 | `--workspace <gid>` | Limit to one workspace |
 | `--project <gid>` | Extract a single project |
+| `--refresh` | Ignore all caches — re-fetch everything from the API |
+| `--refresh-tasks` | Re-fetch individual task details only (keep structure caches) |
 
 ```bash
-# All projects
-ASANA_TOKEN=xxx node extract.js
-
-# One workspace
+# First run — fetches everything and populates all caches
 ASANA_TOKEN=xxx node extract.js --workspace 123456789
 
-# One project
-ASANA_TOKEN=xxx node extract.js --project 987654321
+# Subsequent runs — fully offline, no token needed
+node extract.js --workspace 123456789
+
+# Force re-fetch everything
+ASANA_TOKEN=xxx node extract.js --refresh
+
+# Re-fetch only task content (keep project/section/task-list caches)
+ASANA_TOKEN=xxx node extract.js --refresh-tasks
 ```
 
 Find GIDs in any Asana URL: `https://app.asana.com/0/{workspace_gid}/{project_gid}/...`
