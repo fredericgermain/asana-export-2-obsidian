@@ -68,6 +68,8 @@ const FILTER_WS     = AFTER_FLAG("--workspace");
 const FILTER_PROJ   = AFTER_FLAG("--project");
 const REFRESH_ALL   = FLAG("--refresh");
 const REFRESH_TASKS = FLAG("--refresh-tasks");
+const NO_STORIES    = FLAG("--no-stories");   // skip comment fetching entirely (fastest)
+const CONCURRENCY   = parseInt(AFTER_FLAG("--concurrency") || "10", 10); // parallel story fetches
 
 // ─── Cache helpers ────────────────────────────────────────────────────────────
 
@@ -317,6 +319,24 @@ function buildMarkdown(task, sectionName, projectName, workspaceName) {
   return lines.join("\n");
 }
 
+// ─── Concurrency limiter (no dependencies) ───────────────────────────────────
+
+function pLimit(concurrency) {
+  let active = 0;
+  const queue = [];
+  const next = () => {
+    if (active >= concurrency || !queue.length) return;
+    active++;
+    const { fn, resolve, reject } = queue.shift();
+    fn().then((v) => { active--; resolve(v); next(); })
+        .catch((e) => { active--; reject(e);  next(); });
+  };
+  return (fn) => new Promise((resolve, reject) => {
+    queue.push({ fn, resolve, reject });
+    next();
+  });
+}
+
 // ─── Project processor ────────────────────────────────────────────────────────
 
 async function processProject(project, workspaceName) {
@@ -345,6 +365,27 @@ async function processProject(project, workspaceName) {
   let written = 0, failed = 0;
   const backupSections = [];
 
+  // ── Step 1: fetch all stories in parallel across the whole project ──────────
+  if (!NO_STORIES) {
+    const limit = pLimit(CONCURRENCY);
+    const total = expandedTasks.length;
+    let   done  = 0;
+    process.stdout.write(`  ⚡  fetching stories for ${total} tasks (concurrency=${CONCURRENCY})… `);
+
+    await Promise.all(
+      expandedTasks.map((task) =>
+        limit(async () => {
+          task.stories = await getStories(task.gid);
+          done++;
+          if (done % 20 === 0 || done === total)
+            process.stdout.write(`${done}/${total}… `);
+        })
+      )
+    );
+    console.log("✅");
+  }
+
+  // ── Step 2: write markdown files (synchronous, instant) ─────────────────────
   for (let si = 0; si < allSections.length; si++) {
     const section     = allSections[si];
     const sectionName = sanitize(section.name);
@@ -363,24 +404,15 @@ async function processProject(project, workspaceName) {
       const taskName = sanitize(task.name);
       const mdPath   = path.join(sectionDir, `${pad(ti + 1)}-${taskName}.md`);
 
-      process.stdout.write(`       ✏️  ${task.name.slice(0, 60)}… `);
-
       try {
-        // Fetch stories separately (not in expand) — cached per task
-        task.stories = await getStories(task.gid);
-
         fs.writeFileSync(mdPath, buildMarkdown(task, section.name, project.name, workspaceName), "utf8");
         setFileTimes(mdPath, task);
-
         backupTasks.push(task);
         written++;
-        console.log("✅");
       } catch (err) {
-        console.log(`❌  ${err.message}`);
+        console.log(`  ❌  ${task.name.slice(0, 60)}: ${err.message}`);
         failed++;
       }
-
-      await new Promise((r) => setTimeout(r, 40));
     }
 
     backupSections.push({ gid: section.gid, name: section.name, tasks: backupTasks });
