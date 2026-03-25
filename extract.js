@@ -3,26 +3,32 @@
 /**
  * asana-to-obsidian — Extract Asana projects → Obsidian markdown vault
  *
+ * API strategy:
+ *   Uses the same bulk-expand endpoint Asana's own UI uses:
+ *     GET /projects/{gid}/tasks?opt_expand=(this|subtasks+)
+ *   This returns every task with ALL fields + full recursive subtask tree
+ *   in a single request per project — no per-task API calls needed.
+ *   Stories (comments) require a separate call per task (not covered by expand).
+ *
  * Vault layout:
  *   obsidian_asana/
  *     _cache/
- *       workspaces.json                    ← workspace list
- *       projects-{wsGid}.json              ← project list per workspace
- *       sections-{projectGid}.json         ← section list per project
- *       tasks-{projectGid}.json            ← task list (shallow) per project
- *       tasks/
- *         {taskGid}.json                   ← full task detail (canonical task cache)
+ *       workspaces.json                      ← workspace list
+ *       projects-{wsGid}.json                ← project list per workspace
+ *       sections-{projectGid}.json           ← section list per project
+ *       expanded-{projectGid}.json           ← bulk-expanded task data (main cache)
+ *       stories-{taskGid}.json               ← stories/comments per task
+ *       backup-{projectGid}.json             ← full project backup (all tasks + stories)
  *     {Workspace}/
  *       {Project}/
  *         {sectionIdx}-{Section}/
- *           {taskIdx}-{Task}.md            ← Obsidian note
- *           {taskIdx}-{Task}.json          ← symlinked/copied task detail (sidecar)
+ *           {taskIdx}-{Task}.md
  *
- * Caching rules (all layers):
- *   • Any cache file present → used as-is, API skipped entirely.
+ * Caching rules:
+ *   • Any cache file present → used as-is, API skipped.
  *   • --refresh         ignore ALL caches, re-fetch everything.
- *   • --refresh-tasks   re-fetch only individual task details (keep structure caches).
- *   • No ASANA_TOKEN    runs 100% offline as long as all caches exist.
+ *   • --refresh-tasks   re-fetch expanded tasks + stories (keep workspace/project/section caches).
+ *   • No ASANA_TOKEN    runs 100% offline when all caches exist.
  *
  * Usage:
  *   ASANA_TOKEN=<pat> node extract.js                      # all workspaces
@@ -30,7 +36,7 @@
  *   ASANA_TOKEN=<pat> node extract.js --project <gid>      # one project
  *                     node extract.js --workspace <gid>    # offline (cache must exist)
  *                     node extract.js --refresh            # full re-fetch
- *                     node extract.js --refresh-tasks      # re-fetch task details only
+ *                     node extract.js --refresh-tasks      # re-fetch tasks + stories only
  */
 
 const https = require("https");
@@ -42,7 +48,6 @@ const path  = require("path");
 const TOKEN          = process.env.ASANA_TOKEN;
 const OUTPUT_DIR     = path.resolve("obsidian_asana");
 const CACHE_DIR      = path.join(OUTPUT_DIR, "_cache");
-const TASK_CACHE_DIR = path.join(CACHE_DIR, "tasks");
 const BASE_URL       = "https://app.asana.com/api/1.0";
 
 function requireToken(context) {
@@ -64,7 +69,7 @@ const FILTER_PROJ   = AFTER_FLAG("--project");
 const REFRESH_ALL   = FLAG("--refresh");
 const REFRESH_TASKS = FLAG("--refresh-tasks");
 
-// ─── Generic cache helpers ────────────────────────────────────────────────────
+// ─── Cache helpers ────────────────────────────────────────────────────────────
 
 function cacheRead(file) {
   const p = path.join(CACHE_DIR, file);
@@ -78,48 +83,7 @@ function cacheWrite(file, data) {
   fs.writeFileSync(path.join(CACHE_DIR, file), JSON.stringify(data, null, 2), "utf8");
 }
 
-// Task-specific cache (stored in _cache/tasks/{gid}.json)
-function taskCacheRead(gid) {
-  const p = path.join(TASK_CACHE_DIR, `${gid}.json`);
-  if (!fs.existsSync(p)) return null;
-  try   { return JSON.parse(fs.readFileSync(p, "utf8")); }
-  catch { return null; }
-}
-
-function taskCacheWrite(gid, data) {
-  ensureDir(TASK_CACHE_DIR);
-  const p = path.join(TASK_CACHE_DIR, `${gid}.json`);
-  fs.writeFileSync(p, JSON.stringify(data, null, 2), "utf8");
-  setFileTimes(p, data);
-}
-
 // ─── HTTP helpers ─────────────────────────────────────────────────────────────
-
-function asanaGet(endpoint) {
-  requireToken(endpoint);
-  return new Promise((resolve, reject) => {
-    const url     = `${BASE_URL}${endpoint}`;
-    const options = { headers: { Authorization: `Bearer ${TOKEN}`, Accept: "application/json" } };
-    https.get(url, options, (res) => {
-      let body = "";
-      res.on("data", (c) => (body += c));
-      res.on("end", () => {
-        if (res.statusCode === 429) {
-          const retry = parseInt(res.headers["retry-after"] || "10", 10);
-          console.warn(`⏳  Rate-limited — waiting ${retry}s…`);
-          setTimeout(() => asanaGet(endpoint).then(resolve).catch(reject), retry * 1000);
-          return;
-        }
-        try {
-          const json = JSON.parse(body);
-          if (json.errors) return reject(new Error(json.errors[0].message));
-          resolve(json.data);
-        } catch (e) { reject(new Error(`Bad JSON from ${url}: ${body.slice(0, 200)}`)); }
-      });
-      res.on("error", reject);
-    }).on("error", reject);
-  });
-}
 
 function asanaGetRaw(endpoint) {
   requireToken(endpoint);
@@ -137,13 +101,14 @@ function asanaGetRaw(endpoint) {
           return;
         }
         try { resolve(JSON.parse(body)); }
-        catch (e) { reject(new Error(`Bad JSON: ${body.slice(0, 200)}`)); }
+        catch (e) { reject(new Error(`Bad JSON from ${url.slice(0, 80)}: ${body.slice(0, 200)}`)); }
       });
       res.on("error", reject);
     }).on("error", reject);
   });
 }
 
+// Standard paginated fetch (for workspaces, projects, sections, stories)
 async function asanaGetAll(endpoint, fields = "") {
   const sep   = endpoint.includes("?") ? "&" : "?";
   const query = fields ? `${sep}opt_fields=${fields}&limit=100` : `${sep}limit=100`;
@@ -151,77 +116,107 @@ async function asanaGetAll(endpoint, fields = "") {
   const items = [];
   while (url) {
     const raw = await asanaGetRaw(url);
-    items.push(...raw.data);
+    items.push(...(raw.data || []));
     url = raw.next_page?.uri ? raw.next_page.uri.replace(BASE_URL, "") : null;
   }
+  return items;
+}
+
+// ─── Bulk expand fetch ────────────────────────────────────────────────────────
+//
+// Mirrors what Asana's UI calls:
+//   GET /projects/{gid}/tasks?opt_expand=(this|subtasks+)
+//
+// Returns every task with ALL fields expanded, including fully recursive subtasks.
+// Paginated — Asana may split large projects across multiple pages.
+
+async function fetchExpandedTasks(projectGid) {
+  requireToken(`expanded tasks for project ${projectGid}`);
+  console.log(`  🌐  expanded tasks for project ${projectGid} (API)`);
+
+  const items = [];
+  let   url   = `/projects/${projectGid}/tasks?opt_expand=(this%7Csubtasks%2B)&limit=100`;
+
+  while (url) {
+    const raw = await asanaGetRaw(url);
+    items.push(...(raw.data || []));
+    url = raw.next_page?.uri ? raw.next_page.uri.replace(BASE_URL, "") : null;
+  }
+
   return items;
 }
 
 // ─── Cached structure fetchers ────────────────────────────────────────────────
 
 async function getWorkspaces() {
-  const cacheFile = "workspaces.json";
+  const file = "workspaces.json";
   if (!REFRESH_ALL) {
-    const cached = cacheRead(cacheFile);
-    if (cached) { console.log("  💾  workspaces (cache)"); return cached; }
+    const c = cacheRead(file);
+    if (c) { console.log("  💾  workspaces (cache)"); return c; }
   }
   console.log("  🌐  workspaces (API)");
   const data = await asanaGetAll("/workspaces", "gid,name");
-  cacheWrite(cacheFile, data);
+  cacheWrite(file, data);
   return data;
 }
 
 async function getProjects(wsGid) {
-  const cacheFile = `projects-${wsGid}.json`;
+  const file = `projects-${wsGid}.json`;
   if (!REFRESH_ALL) {
-    const cached = cacheRead(cacheFile);
-    if (cached) { console.log(`  💾  projects for workspace ${wsGid} (cache)`); return cached; }
+    const c = cacheRead(file);
+    if (c) { console.log(`  💾  projects for workspace ${wsGid} (cache)`); return c; }
   }
   console.log(`  🌐  projects for workspace ${wsGid} (API)`);
   const data = await asanaGetAll(`/projects?workspace=${wsGid}&archived=false`, "gid,name");
-  cacheWrite(cacheFile, data);
+  cacheWrite(file, data);
   return data;
 }
 
 async function getSingleProject(projectGid) {
   if (!REFRESH_ALL) {
-    const cacheFiles = fs.existsSync(CACHE_DIR)
-      ? fs.readdirSync(CACHE_DIR).filter((f) => f.startsWith("projects-"))
-      : [];
-    for (const f of cacheFiles) {
+    for (const f of (fs.existsSync(CACHE_DIR) ? fs.readdirSync(CACHE_DIR) : []).filter(f => f.startsWith("projects-"))) {
       const list = cacheRead(f);
-      if (list) {
-        const found = list.find((p) => p.gid === projectGid);
-        if (found) { console.log(`  💾  project ${projectGid} (cache)`); return found; }
-      }
+      const found = list?.find((p) => p.gid === projectGid);
+      if (found) { console.log(`  💾  project ${projectGid} (cache)`); return found; }
     }
   }
   console.log(`  🌐  project ${projectGid} (API)`);
-  return asanaGet(`/projects/${projectGid}?opt_fields=gid,name`);
+  const raw = await asanaGetRaw(`/projects/${projectGid}?opt_fields=gid,name`);
+  return raw.data;
 }
 
 async function getSections(projectGid) {
-  const cacheFile = `sections-${projectGid}.json`;
+  const file = `sections-${projectGid}.json`;
   if (!REFRESH_ALL) {
-    const cached = cacheRead(cacheFile);
-    if (cached) return cached;
+    const c = cacheRead(file);
+    if (c) return c;
   }
   const data = await asanaGetAll(`/projects/${projectGid}/sections`, "gid,name");
-  cacheWrite(cacheFile, data);
+  cacheWrite(file, data);
   return data;
 }
 
-async function getTaskList(projectGid) {
-  const cacheFile = `tasks-${projectGid}.json`;
-  if (!REFRESH_ALL) {
-    const cached = cacheRead(cacheFile);
-    if (cached) return cached;
+// Returns expanded tasks from cache or API. Each task already has all fields + subtasks.
+async function getExpandedTasks(projectGid) {
+  const file = `expanded-${projectGid}.json`;
+  if (!REFRESH_ALL && !REFRESH_TASKS) {
+    const c = cacheRead(file);
+    if (c) { console.log(`  💾  expanded tasks (cache)`); return c; }
   }
-  const data = await asanaGetAll(
-    `/projects/${projectGid}/tasks`,
-    "gid,name,memberships.section.gid,completed"
-  );
-  cacheWrite(cacheFile, data);
+  const data = await fetchExpandedTasks(projectGid);
+  cacheWrite(file, data);
+  return data;
+}
+
+// Stories are not included in the expand — fetch + cache separately per task.
+async function getStories(taskGid) {
+  const file = `stories-${taskGid}.json`;
+  if (!REFRESH_ALL && !REFRESH_TASKS) {
+    const c = cacheRead(file);
+    if (c) return c;
+  }
+  const data = await asanaGetAll(`/tasks/${taskGid}/stories`, "type,text,created_at,created_by.name");
+  cacheWrite(file, data);
   return data;
 }
 
@@ -240,20 +235,16 @@ function pad(n, width = 3) { return String(n).padStart(width, "0"); }
 function ensureDir(dir) { fs.mkdirSync(dir, { recursive: true }); }
 
 /**
- * Stamp a file's atime + mtime from Asana task metadata.
- *   mtime / atime ← modified_at → fallback created_at → fallback now
- *
- * birthtime is OS-managed and cannot be set from Node on Linux.
- * created_at is preserved faithfully in YAML front-matter and .json.
+ * Stamp atime + mtime from Asana task metadata.
+ * mtime ← modified_at → created_at → now
+ * birthtime is OS-managed; cannot be set from Node on Linux.
  */
 function setFileTimes(filePath, task) {
   try {
-    const ts    = task.modified_at || task.created_at;
-    const mtime = ts ? new Date(ts) : new Date();
-    fs.utimesSync(filePath, mtime, mtime);
-  } catch (_) {
-    // Non-fatal — silently skip if the FS doesn't support it
-  }
+    const ts = task.modified_at || task.created_at;
+    const t  = ts ? new Date(ts) : new Date();
+    fs.utimesSync(filePath, t, t);
+  } catch (_) {}
 }
 
 // ─── Markdown builder ─────────────────────────────────────────────────────────
@@ -274,9 +265,8 @@ function buildMarkdown(task, sectionName, projectName, workspaceName) {
   if (task.created_at)  lines.push(`created: ${task.created_at}`);
   if (task.modified_at) lines.push(`modified: ${task.modified_at}`);
 
-  if (task.tags?.length) {
+  if (task.tags?.length)
     lines.push(`tags: [${task.tags.map((t) => `"${t.name}"`).join(", ")}]`);
-  }
 
   if (task.custom_fields?.length) {
     lines.push("custom_fields:");
@@ -289,13 +279,20 @@ function buildMarkdown(task, sectionName, projectName, workspaceName) {
   lines.push("---", "");
   lines.push(`# ${task.name || "Untitled"}`, "");
 
-  if (task.notes?.trim()) { lines.push(task.notes.trim(), ""); }
+  if (task.notes?.trim()) lines.push(task.notes.trim(), "");
 
-  if (task.subtasks?.length) {
-    lines.push("## Subtasks", "");
-    for (const st of task.subtasks) lines.push(`- [${st.completed ? "x" : " "}] ${st.name}`);
-    lines.push("");
+  // Subtasks — now fully recursive from the expand
+  function renderSubtasks(subtasks, depth = 0) {
+    if (!subtasks?.length) return;
+    if (depth === 0) { lines.push("## Subtasks", ""); }
+    const indent = "  ".repeat(depth);
+    for (const st of subtasks) {
+      lines.push(`${indent}- [${st.completed ? "x" : " "}] ${st.name}`);
+      if (st.subtasks?.length) renderSubtasks(st.subtasks, depth + 1);
+    }
+    if (depth === 0) lines.push("");
   }
+  renderSubtasks(task.subtasks);
 
   if (task.attachments?.length) {
     lines.push("## Attachments", "");
@@ -320,47 +317,6 @@ function buildMarkdown(task, sectionName, projectName, workspaceName) {
   return lines.join("\n");
 }
 
-// ─── Individual task fetch (with _cache/tasks/{gid}.json as canonical cache) ──
-
-async function extractTask(task) {
-  const skipTaskCache = REFRESH_ALL || REFRESH_TASKS;
-
-  if (!skipTaskCache) {
-    const cached = taskCacheRead(task.gid);
-    if (cached) {
-      process.stdout.write("💾  ");
-      return { data: cached, fromCache: true };
-    }
-  }
-
-  requireToken(`task ${task.gid}`);
-
-  const taskFields = [
-    "gid", "name", "notes", "completed", "due_on", "start_on",
-    "created_at", "modified_at",
-    "assignee.name",
-    "tags.name",
-    "custom_fields.name,custom_fields.display_value,custom_fields.text_value,custom_fields.number_value,custom_fields.enum_value",
-    "subtasks.name,subtasks.completed",
-    "attachments.name,attachments.download_url,attachments.view_url",
-    "memberships.section.name,memberships.project.name",
-  ].join(",");
-
-  const full = await asanaGet(`/tasks/${task.gid}?opt_fields=${taskFields}`);
-
-  try {
-    full.stories = await asanaGetAll(
-      `/tasks/${task.gid}/stories`,
-      "type,text,created_at,created_by.name"
-    );
-  } catch (_) { full.stories = []; }
-
-  // Save to canonical task cache
-  taskCacheWrite(task.gid, full);
-
-  return { data: full, fromCache: false };
-}
-
 // ─── Project processor ────────────────────────────────────────────────────────
 
 async function processProject(project, workspaceName) {
@@ -368,12 +324,17 @@ async function processProject(project, workspaceName) {
   const projectDir   = path.join(workspaceDir, sanitize(project.name));
   console.log(`\n📁  Project: ${project.name}`);
 
-  const sections = await getSections(project.gid);
-  const allTasks = await getTaskList(project.gid);
+  // Sections (for ordering) + expanded tasks (all fields, one API call)
+  const sections     = await getSections(project.gid);
+  const expandedTasks = await getExpandedTasks(project.gid);
 
-  // Group tasks by section gid
+  // Index expanded tasks by gid for quick lookup
+  const taskByGid = {};
+  for (const t of expandedTasks) taskByGid[t.gid] = t;
+
+  // Group by section gid (memberships still present in expanded response)
   const tasksBySection = {};
-  for (const t of allTasks) {
+  for (const t of expandedTasks) {
     const sid = t.memberships?.[0]?.section?.gid || "__none__";
     if (!tasksBySection[sid]) tasksBySection[sid] = [];
     tasksBySection[sid].push(t);
@@ -381,7 +342,8 @@ async function processProject(project, workspaceName) {
 
   const allSections = sections.length ? sections : [{ gid: "__none__", name: "No Section" }];
 
-  let cached = 0, fetched = 0, failed = 0;
+  let written = 0, failed = 0;
+  const backupSections = [];
 
   for (let si = 0; si < allSections.length; si++) {
     const section     = allSections[si];
@@ -394,33 +356,48 @@ async function processProject(project, workspaceName) {
     ensureDir(sectionDir);
     console.log(`  📂  [${pad(si + 1)}] ${section.name} — ${tasks.length} task(s)`);
 
+    const backupTasks = [];
+
     for (let ti = 0; ti < tasks.length; ti++) {
       const task     = tasks[ti];
       const taskName = sanitize(task.name);
-      const base     = path.join(sectionDir, `${pad(ti + 1)}-${taskName}`);
-      const mdPath   = `${base}.md`;
+      const mdPath   = path.join(sectionDir, `${pad(ti + 1)}-${taskName}.md`);
 
       process.stdout.write(`       ✏️  ${task.name.slice(0, 60)}… `);
 
       try {
-        const { data: full, fromCache } = await extractTask(task);
+        // Fetch stories separately (not in expand) — cached per task
+        task.stories = await getStories(task.gid);
 
-        // Always regenerate .md
-        fs.writeFileSync(mdPath, buildMarkdown(full, section.name, project.name, workspaceName), "utf8");
-        setFileTimes(mdPath, full);
+        fs.writeFileSync(mdPath, buildMarkdown(task, section.name, project.name, workspaceName), "utf8");
+        setFileTimes(mdPath, task);
 
-        fromCache ? cached++ : fetched++;
+        backupTasks.push(task);
+        written++;
         console.log("✅");
       } catch (err) {
         console.log(`❌  ${err.message}`);
         failed++;
       }
 
-      await new Promise((r) => setTimeout(r, 50)); // rate-limit courtesy pause
+      await new Promise((r) => setTimeout(r, 40));
     }
+
+    backupSections.push({ gid: section.gid, name: section.name, tasks: backupTasks });
   }
 
-  console.log(`  📊  ${fetched} fetched from API · ${cached} from cache · ${failed} failed`);
+  // Write full project backup
+  const backupFile = `backup-${project.gid}.json`;
+  cacheWrite(backupFile, {
+    gid:         project.gid,
+    name:        project.name,
+    workspace:   workspaceName,
+    exported_at: new Date().toISOString(),
+    sections:    backupSections,
+  });
+  const totalTasks = backupSections.reduce((n, s) => n + s.tasks.length, 0);
+  console.log(`  💾  backup → _cache/${backupFile}  (${totalTasks} tasks)`);
+  console.log(`  📊  ${written} written · ${failed} failed`);
 }
 
 // ─── Entry point ─────────────────────────────────────────────────────────────
@@ -428,37 +405,30 @@ async function processProject(project, workspaceName) {
 async function main() {
   ensureDir(OUTPUT_DIR);
   ensureDir(CACHE_DIR);
-  ensureDir(TASK_CACHE_DIR);
 
   if (REFRESH_ALL)   console.log("🔄  --refresh: ignoring all caches");
-  if (REFRESH_TASKS) console.log("🔄  --refresh-tasks: re-fetching task details only");
+  if (REFRESH_TASKS) console.log("🔄  --refresh-tasks: re-fetching expanded tasks + stories");
 
-  // Collect projects with their workspace name attached
   const projectQueue = []; // [{ project, workspaceName }]
 
   if (FILTER_PROJ) {
     const project = await getSingleProject(FILTER_PROJ);
-    // Workspace name: try to resolve from any projects cache, fall back to "Unknown"
+    // Resolve workspace name from cache
     let workspaceName = "Unknown";
-    if (fs.existsSync(CACHE_DIR)) {
-      for (const f of fs.readdirSync(CACHE_DIR).filter((f) => f.startsWith("projects-"))) {
-        const list = cacheRead(f);
-        if (list?.find((p) => p.gid === FILTER_PROJ)) {
-          // Try to match wsGid → workspace name from workspaces cache
-          const wsGid = f.replace("projects-", "").replace(".json", "");
-          const wsList = cacheRead("workspaces.json");
-          const ws = wsList?.find((w) => w.gid === wsGid);
-          if (ws) workspaceName = ws.name;
-          break;
-        }
+    for (const f of (fs.existsSync(CACHE_DIR) ? fs.readdirSync(CACHE_DIR) : []).filter(f => f.startsWith("projects-"))) {
+      const list = cacheRead(f);
+      if (list?.find((p) => p.gid === FILTER_PROJ)) {
+        const wsGid  = f.replace("projects-", "").replace(".json", "");
+        const wsList = cacheRead("workspaces.json");
+        const ws     = wsList?.find((w) => w.gid === wsGid);
+        if (ws) workspaceName = ws.name;
+        break;
       }
     }
     projectQueue.push({ project, workspaceName });
   } else {
     const workspaces = await getWorkspaces();
-    const targetWs   = FILTER_WS
-      ? workspaces.filter((w) => w.gid === FILTER_WS)
-      : workspaces;
+    const targetWs   = FILTER_WS ? workspaces.filter((w) => w.gid === FILTER_WS) : workspaces;
 
     if (!targetWs.length) {
       console.error(`❌  Workspace ${FILTER_WS} not found in cache or API.`);
@@ -468,16 +438,11 @@ async function main() {
     for (const ws of targetWs) {
       console.log(`\n🏢  Workspace: ${ws.name}`);
       const wsProjects = await getProjects(ws.gid);
-      for (const project of wsProjects) {
-        projectQueue.push({ project, workspaceName: ws.name });
-      }
+      for (const project of wsProjects) projectQueue.push({ project, workspaceName: ws.name });
     }
   }
 
-  if (!projectQueue.length) {
-    console.log("⚠️  No projects found.");
-    return;
-  }
+  if (!projectQueue.length) { console.log("⚠️  No projects found."); return; }
 
   console.log(`\n🔍  Found ${projectQueue.length} project(s). Starting extraction…`);
 
@@ -487,7 +452,6 @@ async function main() {
 
   console.log(`\n✨  Done! Vault written to:  ${OUTPUT_DIR}`);
   console.log(`📦  Caches stored in:        ${CACHE_DIR}`);
-  console.log(`🗂   Task cache:              ${TASK_CACHE_DIR}`);
 }
 
 main().catch((err) => {
